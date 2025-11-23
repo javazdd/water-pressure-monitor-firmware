@@ -1,0 +1,227 @@
+esphome:
+  name: esp8266-xbee-uno-bridge
+  comment: ESP8266 XBee-form-factor bridge for Arduino UNO A0..A3 (voltages)
+  includes:
+    - dogstatsd_util.h
+
+esp8266:
+  board: esp12e
+  framework:
+    version: recommended
+
+# Keep UART0 free for UNO RX (we only read from RX pin); use logs over network
+logger:
+  level: INFO
+  baud_rate: 0
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "UNO Bridge Setup"
+    password: "changeme123"
+  power_save_mode: none
+
+captive_portal:
+
+api:
+  reboot_timeout: 0s
+
+ota:
+  platform: esphome
+  password: !secret ota_password
+
+web_server:
+  port: 80
+
+# Persistent config values exposed as HA-editable entities
+globals:
+  - id: mqtt_host
+    type: std::string
+    restore_value: true
+    initial_value: '"192.168.88.205"'
+  - id: mqtt_port
+    type: int
+    restore_value: true
+    initial_value: '1883'
+  - id: mqtt_user
+    type: std::string
+    restore_value: true
+    initial_value: '""'
+  - id: mqtt_pass
+    type: std::string
+    restore_value: true
+    initial_value: '""'
+  - id: dog_host
+    type: std::string
+    restore_value: false
+    initial_value: '"192.168.88.204"'
+  - id: dog_port
+    type: int
+    restore_value: false
+    initial_value: '8125'
+
+text:
+  - platform: template
+    id: mqtt_host_text
+    name: "MQTT Host"
+    mode: text
+    optimistic: true
+    restore_value: true
+    on_value:
+      then:
+        - lambda: |-
+            id(mqtt_host) = std::string(x.c_str());
+  - platform: template
+    id: mqtt_user_text
+    name: "MQTT Username"
+    mode: text
+    optimistic: true
+    restore_value: true
+    on_value:
+      then:
+        - lambda: |-
+            id(mqtt_user) = std::string(x.c_str());
+  - platform: template
+    id: mqtt_pass_text
+    name: "MQTT Password"
+    mode: password
+    optimistic: true
+    restore_value: true
+    on_value:
+      then:
+        - lambda: |-
+            id(mqtt_pass) = std::string(x.c_str());
+  - platform: template
+    id: dog_host_text
+    name: "DogStatsD Host"
+    mode: text
+    optimistic: true
+    restore_value: true
+    on_value:
+      then:
+        - lambda: |-
+            id(dog_host) = std::string(x.c_str());
+
+number:
+  - platform: template
+    id: mqtt_port_num
+    name: "MQTT Port"
+    min_value: 1
+    max_value: 65535
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    on_value:
+      then:
+        - lambda: |-
+            id(mqtt_port) = (int)x;
+  - platform: template
+    id: dog_port_num
+    name: "DogStatsD Port"
+    min_value: 1
+    max_value: 65535
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    on_value:
+      then:
+        - lambda: |-
+            id(dog_port) = (int)x;
+
+# Use hardware RX (GPIO3) routed from XBee DIN when shield jumpers connect to D0/D1
+uart:
+  - id: uart_uno
+    rx_pin: RX
+    baud_rate: 115200
+
+# Sensors published to HA (raw volts). Names mapped to your channels
+sensor:
+  - platform: template
+    id: v_tank
+    name: "Tank Voltage (A0)"
+    unit_of_measurement: "V"
+    accuracy_decimals: 3
+  - platform: template
+    id: v_line
+    name: "Line Voltage (A1)"
+    unit_of_measurement: "V"
+    accuracy_decimals: 3
+  - platform: template
+    id: v_prefilter
+    name: "Prefilter Voltage (A2)"
+    unit_of_measurement: "V"
+    accuracy_decimals: 3
+  - platform: template
+    id: v_postfilter
+    name: "Postfilter Voltage (A3)"
+    unit_of_measurement: "V"
+    accuracy_decimals: 3
+
+# Parse UNO CSV lines: ms,A0,A1,A2,A3,V0,V1,V2,V3
+interval:
+  - interval: 200ms
+    then:
+      - lambda: |-
+          static std::string buf;
+          while (id(uart_uno).available()) {
+            uint8_t b; if (!id(uart_uno).read_byte(&b)) break; char c = (char)b;
+            if (c == '\r') continue;
+            if (c == '\n') {
+              // DEBUG: Log raw CSV line
+              ESP_LOGI("uart", "CSV: %s", buf.c_str());
+              
+              char tmp[200]; size_t n = buf.size() < sizeof(tmp)-1 ? buf.size() : sizeof(tmp)-1; memcpy(tmp, buf.c_str(), n); tmp[n]=0;
+              float v[4] = {NAN,NAN,NAN,NAN}; int field=0; char *saveptr=nullptr;
+              for (char *tok = strtok_r(tmp, ",", &saveptr); tok; tok = strtok_r(nullptr, ",", &saveptr)) {
+                // DEBUG: Log each field as we parse it
+                if (field >= 5 && field <= 8) { 
+                  int idx = field - 5; 
+                  v[idx] = atof(tok); 
+                  ESP_LOGI("parse", "Field %d (V%d) = %s -> %.3f", field, idx, tok, v[idx]);
+                }
+                field++;
+              }
+              // DEBUG: Log what we're about to publish
+              ESP_LOGI("publish", "Tank=%.3f Line=%.3f Prefilter=%.3f Postfilter=%.3f", v[0], v[1], v[2], v[3]);
+              
+              if (!isnan(v[0])) id(v_tank).publish_state(v[0]);
+              if (!isnan(v[1])) id(v_line).publish_state(v[1]);
+              if (!isnan(v[2])) id(v_prefilter).publish_state(v[2]);
+              if (!isnan(v[3])) id(v_postfilter).publish_state(v[3]);
+              buf.clear();
+            } else {
+              if (buf.size() < 180) buf.push_back(c); else buf.clear();
+            }
+          }
+  - interval: 15s
+    then:
+      - lambda: |-
+          // Ship metrics to DogStatsD if configured; tags label channels/locations
+          ESP_LOGI("dogstatsd", "Checking DogStatsD config: host='%s' port=%d", id(dog_host).c_str(), id(dog_port));
+          if (id(dog_host).size() > 0 && id(dog_port) > 0) {
+            ESP_LOGI("dogstatsd", "Sending metrics to %s:%d", id(dog_host).c_str(), id(dog_port));
+            // Include explicit host/device tags for easier filtering at DogStatsD/Datadog
+            const std::string hosttag = "host:esp8266-xbee-uno-bridge,device:esp8266-xbee-uno-bridge";
+            // Heartbeat/uptime seconds as a gauge with unit seconds
+            dogstatsd_send_gauge(id(dog_host), id(dog_port), std::string("iot.uptime"), millis() / 1000.0f,
+                                 std::string("env:prod,service:water,source:esp,system:environmental,unit:s,") + hosttag);
+            // Pressure gauges (values are volts now; Datadog units tag remains psi as requested UI-level calibration)
+            std::string common = std::string("env:prod,service:water,source:uno,system:environmental,unit:psi,") + hosttag;
+            dogstatsd_send_gauge(id(dog_host), id(dog_port), std::string("iot.pressure"), id(v_tank).state, common + ",channel:vi1,location:tank");
+            dogstatsd_send_gauge(id(dog_host), id(dog_port), std::string("iot.pressure"), id(v_line).state, common + ",channel:vi2,location:line");
+            dogstatsd_send_gauge(id(dog_host), id(dog_port), std::string("iot.pressure"), id(v_prefilter).state, common + ",channel:vi3,location:prefilter");
+            dogstatsd_send_gauge(id(dog_host), id(dog_port), std::string("iot.pressure"), id(v_postfilter).state, common + ",channel:vi4,location:postfilter");
+            ESP_LOGI("dogstatsd", "Sent 5 metrics (uptime + 4 pressures)");
+          } else {
+            ESP_LOGW("dogstatsd", "DogStatsD NOT configured - no metrics sent");
+          }
+
+status_led:
+  pin:
+    number: 2
+    inverted: true
+
+
